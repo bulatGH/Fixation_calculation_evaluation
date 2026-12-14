@@ -1,8 +1,9 @@
 import pandas as pd
 import numpy as np
-from sklearn.model_selection import KFold
+from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.metrics import roc_auc_score
 import os
+import sys
 import math
 import torch
 import torch.nn as nn
@@ -18,7 +19,11 @@ ROOT_PATHS = [
     "/home/csn801/EyeTrackProject/data/600/27.03.2022"
 ]
 
-SAVE_PATH = '/home/csn801/MICCAI2025_benchmark/expertise_est/transformer_5kfolds_new/'
+# Task: 'reader' (four radiologists), 'unseen' (senior vs unseen early-career), 'senior' (senior vs early-career)
+TASK = sys.argv[1] if len(sys.argv) > 1 else 'reader'
+RADIOLOGIST_MAPPING = {'a': 0, 'b': 1, 'c': 2, 'd': 3} if TASK == 'reader' else {'a': 0, 'b': 0, 'c': 0, 'd': 1}
+
+SAVE_PATH = f'/home/csn801/MICCAI2025_benchmark/expertise_est/transformer_5kfolds_new/{TASK}/'
 
 COLUMNS_TO_DROP = [
     'acceleration_mean', 'acceleration_std', 'case', 'fname',
@@ -27,9 +32,12 @@ COLUMNS_TO_DROP = [
     'timestamp', 'rad_name', 'gaze_path'
 ]
 
-RADIOLOGIST_MAPPING = {'a': 0, 'b': 0, 'c': 0, 'd': 1}
-
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# Use standard attention kernels for numerical stability
+if torch.cuda.is_available():
+    torch.backends.cuda.enable_flash_sdp(False)
+    torch.backends.cuda.enable_mem_efficient_sdp(False)
 
 
 def preprocess(df):
@@ -43,6 +51,13 @@ def has_only_nan_coordinates(df):
     x_all_nan = df['x'].isna().all() if 'x' in df.columns else True
     y_all_nan = df['y'].isna().all() if 'y' in df.columns else True
     return x_all_nan and y_all_nan
+
+
+def get_image_id(path):
+    """Get X-ray image identifier (case and file name) from a sample path."""
+    parts = os.path.normpath(path).split(os.sep)
+    i = parts.index('miccai2025') - 1 if 'miccai2025' in parts else len(parts) - 1
+    return parts[i - 2] + '/' + parts[i]
 
 
 def map_radiologist_label(df, sample_id):
@@ -120,17 +135,28 @@ def split_dataset_into_folds(dataset, n_splits=5):
     """Split dataset into folds, preserving sample_ids."""
     sample_ids = list(dataset.keys())
     
-    kf = KFold(n_splits=n_splits, shuffle=True, random_state=42)
+    kf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=0)
+    
+    radiologists = np.array([str(dataset[sid]['radiologist'].iloc[0]).lower().strip() for sid in sample_ids])
+    labels = [RADIOLOGIST_MAPPING[r] for r in radiologists]
+    groups = [get_image_id(sid) for sid in sample_ids]
     
     folds = {}
-    for fold_idx, (train_idx, val_idx) in enumerate(kf.split(sample_ids)):
-        train_ids = [sample_ids[i] for i in train_idx]
-        val_ids = [sample_ids[i] for i in val_idx]
-        
-        folds[fold_idx] = {
-            'train': {sid: dataset[sid] for sid in train_ids},
-            'val': {sid: dataset[sid] for sid in val_ids}
-        }
+    fold_idx = 0
+    for held_out in (['a', 'b', 'c'] if TASK == 'unseen' else [None]):
+        for train_idx, val_idx in kf.split(sample_ids, labels, groups):
+            if held_out is not None:
+                train_idx = train_idx[radiologists[train_idx] != held_out]
+                val_idx = val_idx[np.isin(radiologists[val_idx], [held_out, 'd'])]
+            train_ids = [sample_ids[i] for i in train_idx]
+            val_ids = [sample_ids[i] for i in val_idx]
+            
+            folds[fold_idx] = {
+                'train': {sid: dataset[sid] for sid in train_ids},
+                'val': {sid: dataset[sid] for sid in val_ids},
+                'held_out': held_out
+            }
+            fold_idx += 1
     
     return folds
 
@@ -247,7 +273,16 @@ class Model(nn.Module):
         x = self.encoder(x, src_key_padding_mask=padding_mask)
         x = x[:, -1, :]  # Use the last time step
         logits = self.output_proj(x)
+        if logits.shape[1] > 2:
+            return self.sf(logits)
         return self.sf(logits)[:, 1]
+
+
+def loss_function(outputs, labels):
+    """BCE loss for two classes, negative log-likelihood for four classes."""
+    if TASK == 'reader':
+        return torch.nn.functional.nll_loss(torch.log(outputs + 1e-9), labels.long())
+    return torch.nn.functional.binary_cross_entropy(outputs, labels.float())
 
 
 def train_epoch(model, train_loader, criterion, optimizer, device):
@@ -352,9 +387,9 @@ def main(input_name):
         
         input_size = train_dataset.sequences[0].shape[1]
         
-        model = Model(input_size)
+        model = Model(input_size, output_size=4 if TASK == 'reader' else 2)
         model = model.to(device)
-        criterion = torch.nn.BCELoss()
+        criterion = loss_function
         optimizer = torch.optim.Adam(model.parameters(), lr=0.00001)
         
         # Training with early stopping based on loss
@@ -378,11 +413,13 @@ def main(input_name):
         
         # Validation
         predictions, probs, labels = validate(model, val_loader, val_dataset, device)
+        for prediction in predictions:
+            prediction['held_out'] = fold['held_out']
         all_predictions.extend(predictions)
         
         # Calculate fold AUC with safety check
         try:
-            fold_auc = roc_auc_score(labels, probs)
+            fold_auc = roc_auc_score(labels, probs, multi_class='ovr')
             fold_aucs.append(fold_auc)
             print(f"    Fold {fold_idx + 1} AUC: {fold_auc:.4f}")
         except ValueError as e:
@@ -395,6 +432,8 @@ def main(input_name):
     
     # Save results
     answers_df = pd.DataFrame(all_predictions)
+    if TASK == 'reader':
+        answers_df[['p_a', 'p_b', 'p_c', 'p_d']] = np.stack(answers_df.pop('y_pred'))
     output_filename = f'predict_rad_{input_name}'
     answers_df.to_csv(os.path.join(SAVE_PATH, output_filename), index=False)
     

@@ -42,7 +42,7 @@ class Config:
     bidirectional: bool = False
     
     # Processing parameters
-    timesteps: int = 25
+    timesteps: int = 20
     batch_size: int = 512
     frequency: int = 100
     window_length: int = 1

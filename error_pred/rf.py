@@ -1,6 +1,6 @@
 import pandas as pd
 import numpy as np
-from sklearn.model_selection import KFold
+from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import roc_auc_score
 import os
@@ -27,8 +27,7 @@ COLUMNS_TO_DROP = [
 
 # Random Forest parameters
 RF_PARAMS = {
-    'n_estimators': 250,
-    'max_depth': 9,
+    'n_estimators': 100,
     'random_state': 10
 }
 
@@ -44,6 +43,13 @@ def has_only_nan_coordinates(df):
     x_all_nan = df['x'].isna().all() if 'x' in df.columns else True
     y_all_nan = df['y'].isna().all() if 'y' in df.columns else True
     return x_all_nan and y_all_nan
+
+
+def get_image_id(path):
+    """Get X-ray image identifier (case and file name) from a sample path."""
+    parts = os.path.normpath(path).split(os.sep)
+    i = parts.index('miccai2025') - 1 if 'miccai2025' in parts else len(parts) - 1
+    return parts[i - 2] + '/' + parts[i]
 
 
 def load_dataset(input_name):
@@ -119,12 +125,12 @@ def train_and_evaluate(X, y, feature_names, sample_ids, input_name):
     
     split_log_path = os.path.join(SAVE_PATH, f'splits_{input_name.replace(".csv", ".txt")}')
     
-    kf = KFold(n_splits=5, shuffle=True, random_state=42)
+    kf = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=0)
     
     with open(split_log_path, 'w') as f:
         f.write(f"Random Forest Parameters: {RF_PARAMS}\n\n")
         
-        for fold_idx, (train_index, test_index) in enumerate(kf.split(X), 1):
+        for fold_idx, (train_index, test_index) in enumerate(kf.split(X, y, [get_image_id(sid) for sid in sample_ids]), 1):
             X_train, X_test = X.iloc[train_index], X.iloc[test_index]
             y_train, y_test = y.iloc[train_index], y.iloc[test_index]
 

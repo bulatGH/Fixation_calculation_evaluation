@@ -1,6 +1,6 @@
 import pandas as pd
 import numpy as np
-from sklearn.model_selection import KFold
+from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.metrics import roc_auc_score
 import os
 import math
@@ -29,6 +29,11 @@ COLUMNS_TO_DROP = [
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+# Use standard attention kernels for numerical stability
+if torch.cuda.is_available():
+    torch.backends.cuda.enable_flash_sdp(False)
+    torch.backends.cuda.enable_mem_efficient_sdp(False)
+
 
 def preprocess(df):
     """Drop unnecessary columns from the dataframe."""
@@ -41,6 +46,13 @@ def has_only_nan_coordinates(df):
     x_all_nan = df['x'].isna().all() if 'x' in df.columns else True
     y_all_nan = df['y'].isna().all() if 'y' in df.columns else True
     return x_all_nan and y_all_nan
+
+
+def get_image_id(path):
+    """Get X-ray image identifier (case and file name) from a sample path."""
+    parts = os.path.normpath(path).split(os.sep)
+    i = parts.index('miccai2025') - 1 if 'miccai2025' in parts else len(parts) - 1
+    return parts[i - 2] + '/' + parts[i]
 
 
 def create_dict_dataset(input_name):
@@ -94,10 +106,13 @@ def split_dataset_into_folds(dataset, n_splits=5):
     """Split dataset into folds, preserving sample_ids."""
     sample_ids = list(dataset.keys())
     
-    kf = KFold(n_splits=n_splits, shuffle=True, random_state=42)
+    kf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=0)
     
     folds = {}
-    for fold_idx, (train_idx, val_idx) in enumerate(kf.split(sample_ids)):
+    labels = [dataset[sid]['label'].iloc[0] for sid in sample_ids]
+    groups = [get_image_id(sid) for sid in sample_ids]
+
+    for fold_idx, (train_idx, val_idx) in enumerate(kf.split(sample_ids, labels, groups)):
         train_ids = [sample_ids[i] for i in train_idx]
         val_ids = [sample_ids[i] for i in val_idx]
         

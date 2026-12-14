@@ -1,6 +1,6 @@
 import pandas as pd
 import numpy as np
-from sklearn.model_selection import KFold
+from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.svm import SVC
 from sklearn.preprocessing import StandardScaler
 from sklearn.inspection import permutation_importance
@@ -18,7 +18,11 @@ ROOT_PATHS = [
     "/home/csn801/EyeTrackProject/data/600/27.03.2022"
 ]
 
-SAVE_PATH = '/home/csn801/MICCAI2025_benchmark/expertise_est/svm_5kfold_final/'
+# Task: 'reader' (four radiologists), 'unseen' (senior vs unseen early-career), 'senior' (senior vs early-career)
+TASK = sys.argv[1] if len(sys.argv) > 1 else 'reader'
+RADIOLOGIST_MAPPING = {'a': 0, 'b': 1, 'c': 2, 'd': 3} if TASK == 'reader' else {'a': 0, 'b': 0, 'c': 0, 'd': 1}
+
+SAVE_PATH = f'/home/csn801/MICCAI2025_benchmark/expertise_est/svm_5kfold_final/{TASK}/'
 
 COLUMNS_TO_DROP = [
     'acceleration_mean', 'acceleration_std', 'case', 'fname',
@@ -29,11 +33,7 @@ COLUMNS_TO_DROP = [
 
 # SVM configurations: (name, params)
 SVM_CONFIGS = [
-    ('SVC_linear', {'kernel': 'linear', 'C': 1}),
     ('SVC_rbf', {'kernel': 'rbf', 'C': 1, 'gamma': 'scale'}),
-    ('SVC_poly_d2', {'kernel': 'poly', 'C': 1, 'degree': 2}),
-    ('SVC_poly_d3', {'kernel': 'poly', 'C': 1, 'degree': 3}),
-    ('SVC_sigmoid', {'kernel': 'sigmoid', 'C': 1}),
 ]
 
 NAMES = [
@@ -61,6 +61,26 @@ def has_only_nan_coordinates(df):
     x_all_nan = df['x'].isna().all() if 'x' in df.columns else True
     y_all_nan = df['y'].isna().all() if 'y' in df.columns else True
     return x_all_nan and y_all_nan
+
+
+def get_image_id(path):
+    """Get X-ray image identifier (case and file name) from a sample path."""
+    parts = os.path.normpath(path).split(os.sep)
+    i = parts.index('miccai2025') - 1 if 'miccai2025' in parts else len(parts) - 1
+    return parts[i - 2] + '/' + parts[i]
+
+
+def get_splits(X, y, groups, radiologists):
+    """Split samples into 5 folds grouped by image; for 'unseen' task, exclude each early-career radiologist from training."""
+    kf = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=0)
+    splits = []
+    for held_out in (['a', 'b', 'c'] if TASK == 'unseen' else [None]):
+        for train_index, test_index in kf.split(X, y, groups):
+            if held_out is not None:
+                train_index = train_index[radiologists[train_index] != held_out]
+                test_index = test_index[np.isin(radiologists[test_index], [held_out, 'd'])]
+            splits.append((held_out, train_index, test_index))
+    return splits
 
 
 def load_dataset(input_name):
@@ -115,7 +135,7 @@ def load_dataset(input_name):
     file_paths = [fp for fp, valid in zip(file_paths, valid_mask) if valid]
     
     dataset = dataset.dropna().reset_index(drop=True)
-    dataset['label'] = dataset['radiologist'].map({'a': 0, 'b': 0, 'c': 0, 'd': 1})
+    dataset['label'] = dataset['radiologist'].map(RADIOLOGIST_MAPPING)
     
     return dataset, file_paths
 
@@ -135,23 +155,25 @@ def get_feature_importance(model, X_test, y_test, kernel):
             model, X_test, y_test, 
             n_repeats=10, 
             random_state=42,
-            scoring='roc_auc'
+            scoring='roc_auc_ovr' if TASK == 'reader' else 'roc_auc'
         )
         return perm_imp.importances_mean
 
 
-def train_and_evaluate_svm(X, y, feature_names, file_paths, input_name, svm_name, svm_params):
+def train_and_evaluate_svm(X, y, feature_names, file_paths, input_name, svm_name, svm_params, radiologists):
     """Train SVM with 5-fold CV and return predictions and feature importances."""
     y_probs = []
     y_true = []
+    sample_ids = []
+    held_outs = []
     importances = []
     
     split_log_path = os.path.join(SAVE_PATH, f'splits_{svm_name}_{input_name.replace(".csv", ".txt")}')
     
-    kf = KFold(n_splits=5, shuffle=True, random_state=42)
+    splits = get_splits(X, y, [get_image_id(fp) for fp in file_paths], radiologists)
     
     with open(split_log_path, 'w') as f:
-        for fold_idx, (train_index, test_index) in enumerate(kf.split(X), 1):
+        for fold_idx, (held_out, train_index, test_index) in enumerate(splits, 1):
             X_train, X_test = X.iloc[train_index].copy(), X.iloc[test_index].copy()
             y_train, y_test = y.iloc[train_index], y.iloc[test_index]
 
@@ -180,9 +202,12 @@ def train_and_evaluate_svm(X, y, feature_names, file_paths, input_name, svm_name
             importances.append(fold_importance)
             
             # Get predictions
-            y_prob = model.predict_proba(X_test_scaled)[:, 1]
+            y_prob = model.predict_proba(X_test_scaled)
+            y_prob = y_prob if TASK == 'reader' else y_prob[:, 1]
             y_probs.extend(y_prob)
             y_true.extend(y_test)
+            sample_ids.extend(test_paths)
+            held_outs.extend([held_out] * len(test_index))
 
     # Calculate mean feature importance across folds
     mean_importances = np.mean(importances, axis=0)
@@ -191,7 +216,11 @@ def train_and_evaluate_svm(X, y, feature_names, file_paths, input_name, svm_name
         'importance': mean_importances
     }).sort_values(by='importance', ascending=False)
     
-    answers_df = pd.DataFrame({'y_pred': y_probs, 'y': y_true})
+    answers_df = pd.DataFrame({'sample_id': sample_ids, 'held_out': held_outs, 'y': y_true})
+    if TASK == 'reader':
+        answers_df[['p_a', 'p_b', 'p_c', 'p_d']] = np.array(y_probs)
+    else:
+        answers_df['y_pred'] = y_probs
     
     return feat_imp_df, answers_df
 
@@ -213,7 +242,7 @@ def main(input_name):
         print(f"\n  Training {svm_name}...")
         
         feat_imp_df, answers_df = train_and_evaluate_svm(
-            X, y, X.columns, file_paths, input_name, svm_name, svm_params
+            X, y, X.columns, file_paths, input_name, svm_name, svm_params, dataset['radiologist'].values
         )
         
         # Save predictions
