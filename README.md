@@ -58,7 +58,6 @@ Performance metrics (accuracy and AUC) for the diagnostic error prediction task.
 
 If you want to test your identification method on our data, please contact:
 - bulat@di.ku.dk
-- yxyuan@ee.cuhk.edu.hk
 
 ## References
 
